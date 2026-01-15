@@ -1,170 +1,118 @@
+import os
+import json
+import struct
+import threading
+import requests
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import threading, os, json, re
-from win10toast import ToastNotifier
+from tkinter import ttk, filedialog
 
-# ---------- Subliminal ----------
-try:
-    from subliminal import Video, download_best_subtitles, save_subtitles, region
-    from babelfish import Language
-    region.configure("dogpile.cache.memory")
-    SUB_OK = True
-except Exception as e:
-    SUB_OK = False
-    SUB_ERR = str(e)
-
+# ================= CONFIG =================
 APP_NAME = "Auto Subtitle Downloader"
-CFG_PATH = os.path.join(os.path.expanduser("~"), ".subtitle_downloader.json")
+CFG_FILE = os.path.join(os.path.expanduser("~"), ".subtitle_downloader.json")
 DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
 
-toaster = ToastNotifier()
+OPENSUB_API = "https://api.opensubtitles.com/api/v1"
+API_KEY = "PEJ2DISy4rtr0JCQNZDgqwAdz9BG7IOy"   # ← keep your key here
+# =========================================
 
 
+# ---------- OpenSubtitles hash ----------
+def compute_hash(path):
+    size = os.path.getsize(path)
+    h = size
+    with open(path, "rb") as f:
+        for _ in range(65536 // 8):
+            h += struct.unpack("<Q", f.read(8))[0]
+        f.seek(max(0, size - 65536))
+        for _ in range(65536 // 8):
+            h += struct.unpack("<Q", f.read(8))[0]
+    return f"{h & 0xFFFFFFFFFFFFFFFF:016x}", size
+
+
+def safe_json(resp):
+    if "application/json" not in resp.headers.get("Content-Type", ""):
+        return None
+    try:
+        return resp.json()
+    except Exception:
+        return None
+
+
+# ================= APP ===================
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title(APP_NAME)
-        self.root.geometry("920x480")
-        self.root.configure(bg="#1f1f1f")
+        root.title(APP_NAME)
+        root.geometry("940x500")
+        root.configure(bg="#1f1f1f")
 
-        # state
-        self.fullscreen = False
-        self.use_root = True  # default ON
         self.video_path = None
+        self.use_root = True
 
-        # config
-        self.cfg = {"dir": DESKTOP, "lang": "eng"}
-        if os.path.exists(CFG_PATH):
-            self.cfg.update(json.load(open(CFG_PATH, "r", encoding="utf-8")))
+        self.cfg = {"dir": DESKTOP}
+        if os.path.exists(CFG_FILE):
+            self.cfg.update(json.load(open(CFG_FILE, "r", encoding="utf-8")))
 
         self._style()
         self._ui()
 
-        if not SUB_OK:
-            messagebox.showerror("Missing dependency", SUB_ERR)
-
     # ---------- UI ----------
     def _ui(self):
-        container = ttk.Frame(self.root, padding=14)
-        container.pack(fill="both", expand=True)
+        f = ttk.Frame(self.root, padding=14)
+        f.pack(fill="both", expand=True)
 
-        ttk.Label(
-            container,
-            text=APP_NAME,
-            font=("Segoe UI Semibold", 16)
-        ).pack(anchor="w")
+        ttk.Label(f, text=APP_NAME,
+                  font=("Segoe UI Semibold", 16)).pack(anchor="w")
 
-        self.query = tk.StringVar()
-        entry = ttk.Entry(
-            container,
-            textvariable=self.query,
-            width=100,
-            style="Dark.TEntry"
-        )
-        entry.pack(pady=10)
-        entry.bind("<Return>", lambda _: self.start_from_text())
+        self.entry = ttk.Entry(f, width=100, style="Dark.TEntry")
+        self.entry.pack(pady=10)
+        self.entry.bind("<Return>", self.manual_search)
 
-        btns = ttk.Frame(container)
-        btns.pack(anchor="w", pady=6)
+        btns = ttk.Frame(f)
+        btns.pack(anchor="w", pady=4)
 
-        ttk.Button(
-            btns, text="Search & Download",
-            command=self.start_from_text
-        ).pack(side="left")
+        ttk.Button(btns, text="Pick Video File",
+                   style="Accent.TButton",
+                   command=self.pick_video).pack(side="left")
 
-        ttk.Button(
-            btns, text="Pick Video File",
-            style="Accent.TButton",
-            command=self.pick_video
-        ).pack(side="left", padx=6)
-
-        self.root_btn = ttk.Button(
-            btns,
-            text="Root Folder: ON",
-            command=self.toggle_root
-        )
+        self.root_btn = ttk.Button(btns, text="Root Folder: ON",
+                                   command=self.toggle_root)
         self.root_btn.pack(side="left", padx=6)
 
-        ttk.Button(
-            btns, text="Choose Folder",
-            command=self.choose_folder
-        ).pack(side="left", padx=6)
+        self.choose_btn = ttk.Button(btns, text="Choose Folder",
+                                     command=self.choose_folder)
+        self.choose_btn.pack(side="left", padx=6)
 
-        ttk.Label(container, text="Log:").pack(anchor="w", pady=(14, 4))
-        self.log = tk.Text(
-            container,
-            height=11,
-            bg="#121212",
-            fg="#d0d0d0",
-            insertbackground="#ffffff",
-            relief="flat"
-        )
+        ttk.Label(f, text="Log:").pack(anchor="w", pady=(14, 4))
+        self.log = tk.Text(f, height=12,
+                           bg="#121212", fg="#d0d0d0",
+                           insertbackground="#ffffff")
         self.log.pack(fill="x")
 
         self.status = tk.StringVar(value="Idle")
-        ttk.Label(
-            container,
-            textvariable=self.status,
-            foreground="#9cdcfe"
-        ).pack(anchor="w", pady=8)
+        ttk.Label(f, textvariable=self.status,
+                  foreground="#9cdcfe").pack(anchor="w", pady=8)
 
-        self.root.bind("<F11>", lambda _: self.toggle_fullscreen())
-
-    # ---------- Styling ----------
     def _style(self):
         s = ttk.Style()
         s.theme_use("clam")
-
         s.configure(".", background="#1f1f1f", foreground="#e0e0e0")
-        s.configure(
-            "TButton",
-            background="#2b2b2b",
-            foreground="#ffffff",
-            padding=8
-        )
+        s.configure("TButton", background="#2b2b2b", foreground="#ffffff")
         s.map("TButton", background=[("active", "#3a3a3a")])
-
-        s.configure(
-            "Accent.TButton",
-            foreground="#00e676",
-            bordercolor="#00e676",
-            focusthickness=2,
-            focuscolor="#00e676"
-        )
-
-        s.configure(
-            "Dark.TEntry",
-            fieldbackground="#000000",
-            foreground="#ffffff",
-            insertcolor="#ffffff"
-        )
+        s.configure("Accent.TButton",
+                    foreground="#00e676",
+                    bordercolor="#00e676")
+        s.configure("Dark.TEntry",
+                    fieldbackground="#000000",
+                    foreground="#ffffff",
+                    insertcolor="#ffffff")
 
     # ---------- Helpers ----------
     def log_msg(self, msg):
-        self.root.after(
-            0,
-            lambda: (
-                self.log.insert(tk.END, msg + "\n"),
-                self.log.see(tk.END)
-            )
+        self.root.after(0, lambda:
+            (self.log.insert(tk.END, msg + "\n"),
+             self.log.see(tk.END))
         )
-
-    def notify(self, title, msg):
-        try:
-            toaster.show_toast(title, msg, duration=5, threaded=True)
-        except Exception:
-            pass
-
-    def save_cfg(self):
-        json.dump(self.cfg, open(CFG_PATH, "w", encoding="utf-8"), indent=2)
-
-    # ---------- Folder logic ----------
-    def choose_folder(self):
-        d = filedialog.askdirectory()
-        if d:
-            self.cfg["dir"] = d
-            self.save_cfg()
-            self.log_msg(f"Download folder set: {d}")
 
     def toggle_root(self):
         self.use_root = not self.use_root
@@ -172,10 +120,20 @@ class App:
             text=f"Root Folder: {'ON' if self.use_root else 'OFF'}"
         )
 
+    def choose_folder(self):
+        if self.use_root:
+            self.log_msg("Disable Root Folder to choose a custom directory.")
+            return
+        d = filedialog.askdirectory(initialdir=self.cfg.get("dir", DESKTOP))
+        if d:
+            self.cfg["dir"] = d
+            json.dump(self.cfg, open(CFG_FILE, "w", encoding="utf-8"), indent=2)
+            self.log_msg(f"Download folder set to: {d}")
+
     def target_dir(self):
         if self.use_root and self.video_path:
             return os.path.dirname(self.video_path)
-        return self.cfg.get("dir") or DESKTOP
+        return self.cfg.get("dir", DESKTOP)
 
     # ---------- Actions ----------
     def pick_video(self):
@@ -185,71 +143,112 @@ class App:
         )
         if not p:
             return
-
         self.video_path = p
-        self.query.set(self.clean_name(os.path.basename(p)))
-        self.start_worker(Video.fromname(os.path.basename(p)))
+        self.entry.delete(0, tk.END)
+        self.entry.insert(0, os.path.splitext(os.path.basename(p))[0])
+        self.status.set("Searching…")
+        threading.Thread(target=self.hash_worker, daemon=True).start()
 
-    def start_from_text(self):
-        q = self.query.get().strip()
+    def manual_search(self, _):
+        q = self.entry.get().strip()
         if not q:
             return
-        self.video_path = None
-        self.start_worker(Video.fromname(q + ".mkv"))
+        self.status.set("Searching…")
+        threading.Thread(target=self.query_worker, args=(q,), daemon=True).start()
 
-    def start_worker(self, video):
-        self.status.set("Searching subtitles...")
-        threading.Thread(
-            target=self.worker,
-            args=(video,),
-            daemon=True
-        ).start()
+    # ---------- Core logic ----------
+    def headers(self):
+        return {
+            "Api-Key": API_KEY,
+            "User-Agent": APP_NAME,
+            "Accept": "application/json"
+        }
 
-    # ---------- Worker ----------
-    def worker(self, video):
+    def hash_worker(self):
         try:
-            self.log_msg("Searching best subtitles (providers may be slow)...")
+            self.log_msg("Computing video hash (fast)…")
+            h, size = compute_hash(self.video_path)
 
-            res = download_best_subtitles(
-                {video},
-                {Language(self.cfg["lang"])},
-                providers=None,
-                hearing_impaired=False
+            self.log_msg("Searching subtitles by hash…")
+            r = requests.get(
+                f"{OPENSUB_API}/subtitles",
+                headers=self.headers(),
+                params={"moviehash": h, "moviebytesize": size, "languages": "en"},
+                timeout=10
             )
 
-            subs = res.get(video)
-            if not subs:
-                self.status.set("No subtitles found")
-                self.log_msg("No subtitles found")
-                self.notify(APP_NAME, "No subtitles found")
+            data = safe_json(r)
+            if not data or not data.get("data"):
+                self.log_msg("No hash match found, falling back to title search.")
+                title = self.entry.get().strip()
+                self.query_worker(title)
                 return
 
-            save_subtitles(video, subs, directory=self.target_dir())
-
-            self.status.set("Subtitle downloaded")
-            self.log_msg(f"Subtitle saved to: {self.target_dir()}")
-            self.notify(APP_NAME, "Subtitle downloaded successfully")
+            self.download_file(data["data"][0])
 
         except Exception as e:
             self.status.set("Error")
-            self.log_msg(f"ERROR: {e}")
-            self.notify(APP_NAME, "Subtitle download failed")
+            self.log_msg(str(e))
 
-    # ---------- Utils ----------
-    def toggle_fullscreen(self):
-        self.fullscreen = not self.fullscreen
-        self.root.attributes("-fullscreen", self.fullscreen)
+    def query_worker(self, query):
+        try:
+            self.log_msg(f"Searching subtitles by title: {query}")
+            r = requests.get(
+                f"{OPENSUB_API}/subtitles",
+                headers=self.headers(),
+                params={
+                    "query": query,
+                    "languages": "en",
+                    "order_by": "download_count",
+                    "order_direction": "desc"
+                },
+                timeout=10
+            )
 
-    def clean_name(self, name):
-        name = os.path.splitext(name)[0]
-        name = re.sub(r"[._]", " ", name)
-        name = re.sub(
-            r"\b(720p|1080p|2160p|x264|x265|bluray|webrip|webdl|hdr)\b",
-            "",
-            name,
-            flags=re.I
-        )
-        return name.strip()
+            data = safe_json(r)
+            if not data or not data.get("data"):
+                self.status.set("No subtitles found")
+                self.log_msg("No subtitles found.")
+                return
+
+            self.download_file(data["data"][0])
+
+        except Exception as e:
+            self.status.set("Error")
+            self.log_msg(str(e))
+
+    def download_file(self, item):
+        try:
+            file_id = item["attributes"]["files"][0]["file_id"]
+            self.log_msg("Downloading subtitle…")
+
+            r = requests.post(
+                f"{OPENSUB_API}/download",
+                headers=self.headers(),
+                json={"file_id": file_id},
+                timeout=10
+            )
+
+            data = safe_json(r)
+            if not data or "link" not in data:
+                self.status.set("Download failed")
+                self.log_msg("Download failed.")
+                return
+
+            content = requests.get(data["link"], timeout=10).content
+            name = os.path.splitext(
+                os.path.basename(self.video_path or self.entry.get())
+            )[0]
+
+            out = os.path.join(self.target_dir(), name + ".srt")
+            open(out, "wb").write(content)
+
+            self.status.set("Subtitle downloaded")
+            self.log_msg(f"Saved to: {out}")
+
+        except Exception as e:
+            self.status.set("Error")
+            self.log_msg(str(e))
 
 
 def main():
